@@ -4,8 +4,12 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
+WatchdogSec=900
 ExecStart=/usr/bin/python3 %h/nibe-pi/nibe_price_control.py --daemon --config %h/nibe-pi/config.json
+# Efter stopp/krasch/SIGKILL: slå av reläpinnarna (bara när dry_run är false)
+ExecStopPost=-/usr/bin/python3 %h/nibe-pi/relay_failsafe.py %h/nibe-pi/config.json
 Restart=always
 RestartSec=30
 Environment=PYTHONUNBUFFERED=1

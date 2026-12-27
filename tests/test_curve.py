@@ -1,11 +1,12 @@
 from pathlib import Path
 
-import importlib.util, json, sys
-from datetime import datetime, timedelta
+import importlib.util, json, os, sys, time, logging
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 spec = importlib.util.spec_from_file_location("n", str(Path(__file__).resolve().parent.parent / "nibe_price_control.py"))
 n = importlib.util.module_from_spec(spec); spec.loader.exec_module(n)
 TZ = ZoneInfo("Europe/Stockholm")
+UTC = timezone.utc
 cfg = json.loads(json.dumps(n.DEFAULTS))
 cfg["dry_run"] = True
 fails = 0
@@ -14,9 +15,9 @@ def check(name, cond, info=""):
     print(("OK  " if cond else "FAIL"), name, info)
     if not cond: fails += 1
 
-def run(st, t, delta, outdoor=0.0, c=cfg):
+def run(st, t, delta, outdoor=0.0, c=cfg, ch1_on=False):
     w = None if delta is None else {"delta": delta, "now": outdoor}
-    return n.update_curve_channels(c, st, t, w)
+    return n.update_curve_channels(c, st, t, w, ch1_on=ch1_on)
 
 t0 = datetime(2026, 12, 27, 8, 0, tzinfo=TZ)
 
@@ -105,5 +106,266 @@ run(st, t0, 6, 1)
 i = run(st, t0 + timedelta(minutes=15), 1, 1)
 check("prognos ej längre varmare: kanal 3 av tidigt", not i["ch3_on"], i["ch3_reason"])
 
+# ================= nya tester (kodgranskning) =================
+import tempfile, shutil, io
+TMP = Path(tempfile.mkdtemp(prefix="nibe-test-"))
+
+class FakeRelay:
+    def __init__(self):
+        self.level = {1: False, 2: False, 3: False}
+    def set(self, block):
+        self.level[1] = bool(block)
+    def set_channel(self, ch, on, reason=""):
+        self.level[ch] = bool(on)
+    def all_off(self):
+        self.level = {1: False, 2: False, 3: False}
+
+def mkcfg(name):
+    c = json.loads(json.dumps(cfg))
+    d = TMP / name; d.mkdir()
+    c["state_file"] = str(d / "state.json")
+    c["cache_dir"] = str(d / "cache")
+    c["web_port"] = 0
+    return c, d
+
+# ---- kanal 1 och kanal 3 aldrig samtidigt
+st = {}
+i = run(st, t0, 6, outdoor=1, ch1_on=True)
+check("kanal 1 till: kanal 3 slår inte till", not i["ch3_on"], i["ch3_reason"])
+st = {}
+run(st, t0, 6, outdoor=1)
+i = run(st, t0 + timedelta(minutes=10), 6, outdoor=1, ch1_on=True)
+check("kanal 1 slår till: kanal 3 släpps", not i["ch3_on"] and "kanal 1" in i["ch3_reason"], i["ch3_reason"])
+check("släppt blockering bokförd", st["ch3_intervals"][0]["end"] is not None, st["ch3_intervals"])
+
+# ---- step(): kanal 1 via pris, kanal 3 via prognos
+c, d = mkcfg("step")
+real_weather = n.weather_summary
+fc = {"delta": 6.0, "outdoor": 1.0}
+n.weather_summary = lambda cfg_, td=None, to=None: {"now": fc["outdoor"], "lead": 6, "t_lead": fc["outdoor"] + fc["delta"],
+                                                     "delta": fc["delta"], "step": 0, "avg6": None, "avg12": None,
+                                                     "avg24": None, "series": []}
+sp = Path(c["state_file"]); r = FakeRelay()
+n.step(c, r, sp, test_spot=0.0)
+check("step: lågt pris, varmare -> kanal 3 till, kanal 1 av", r.level[3] and not r.level[1], r.level)
+n.step(c, r, sp, test_spot=5.0)
+st = json.loads(sp.read_text())
+check("step: högt pris -> kanal 1 till och kanal 3 släppt", r.level[1] and not r.level[3], (r.level, st.get("ch3_reason")))
+check("step: state sparad atomärt, ingen tmp kvar", not list(d.glob(".state.json*tmp")) and sp.exists())
+
+# ---- kanal 1 hysteres och hålltid
+c, d = mkcfg("hyst")
+sp = Path(c["state_file"]); r = FakeRelay()
+fc["delta"] = 0.0
+dh = n.dh_price(c, datetime.now(TZ))
+be = n.breakeven_spot(c, dh)
+h = c["hysteresis_kr_kwh"]
+k = c["cop"] / (1 + c["vat_rate"])  # spot-skillnad per kr/kWh värme
+n.step(c, r, sp, test_spot=be + k * h / 2)
+check("kanal 1: inom hysteres över brytpunkt -> förblir av", not r.level[1], be)
+n.step(c, r, sp, test_spot=be + k * (h + 0.01))
+check("kanal 1: över brytpunkt + hysteres -> till", r.level[1])
+st = json.loads(sp.read_text())
+check("kanal 1: last_switch har tidszon", datetime.fromisoformat(st["last_switch"]).tzinfo is not None, st["last_switch"])
+n.step(c, r, sp, test_spot=be - k * h / 2)
+check("kanal 1: inom hysteres under brytpunkt -> kvar till", r.level[1])
+n.step(c, r, sp, test_spot=be - k * (h + 0.01))
+check("kanal 1: under men hålltid ej passerad -> kvar till", r.level[1])
+st = json.loads(sp.read_text()); st["last_switch"] = (datetime.now(TZ) - timedelta(minutes=60)).isoformat(); sp.write_text(json.dumps(st))
+n.step(c, r, sp, test_spot=be - k * (h + 0.01))
+check("kanal 1: under och hålltid passerad -> av", not r.level[1])
+
+# ---- last_switch utan tidszon
+c, d = mkcfg("notz")
+sp = Path(c["state_file"]); r = FakeRelay()
+sp.write_text(json.dumps({"block_compressor": False, "last_switch": (datetime.now() - timedelta(minutes=5)).replace(tzinfo=None).isoformat()}))
+try:
+    n.step(c, r, sp, test_spot=5.0)
+    ok = not r.level[1]
+    err = ""
+except Exception as exc:
+    ok, err = False, repr(exc)
+check("last_switch utan tidszon: inget TypeError, hålltid gäller", ok, err)
+check("_parse lägger på tidszon", n._parse("2026-12-27T10:00:00").tzinfo is not None)
+
+# ---- prisfel -> kanal 1 av (fail-safe)
+c, d = mkcfg("priceerr")
+sp = Path(c["state_file"]); r = FakeRelay()
+sp.write_text(json.dumps({"block_compressor": True, "last_switch": datetime.now(TZ).isoformat()}))
+real_cs = n.current_spot
+def boom(*a, **k):
+    raise OSError("nätet nere")
+n.current_spot = boom
+n.step(c, r, sp)
+st = json.loads(sp.read_text())
+check("prisfel: kanal 1 av", not r.level[1] and st["block_compressor"] is False)
+n.current_spot = real_cs
+
+# ---- trasig state.json
+c, d = mkcfg("broken")
+sp = Path(c["state_file"])
+sp.write_text('{"block_compressor": tru')
+recs = []
+class LH(logging.Handler):
+    def emit(self, rec): recs.append(rec.getMessage())
+lh = LH(); n.log.addHandler(lh)
+st = n.load_state(sp)
+n.log.removeHandler(lh)
+check("trasig state: standardläge", st == {"block_compressor": False, "last_switch": None}, st)
+check("trasig state: varning loggad", any("Kunde inte läsa" in m for m in recs), recs)
+check("trasig state: sparad som .corrupt", (d / "state.json.corrupt").exists() and not sp.exists())
+sp.write_text("[1, 2]")
+check("state som lista: standardläge", n.load_state(sp) == {"block_compressor": False, "last_switch": None})
+n.save_state(sp, {"a": 1})
+check("save_state atomärt", json.loads(sp.read_text()) == {"a": 1} and not list(d.glob(".state*tmp")))
+
+# ---- gammal vädercache
+c, d = mkcfg("weather")
+cache = Path(c["cache_dir"]); cache.mkdir()
+src = Path(__file__).resolve().parent / "fixtures" / "smhi.json"
+def write_cache(age_h, ref_age_h=None):
+    data = json.loads(src.read_text())
+    base = datetime.now(UTC)
+    shift = timedelta(hours=0)
+    # flytta seriens tider så att "nu" finns i serien
+    first = datetime.fromisoformat(data["timeSeries"][0]["time"].replace("Z", "+00:00"))
+    shift = base - first - timedelta(hours=1)
+    for e in data["timeSeries"]:
+        t = datetime.fromisoformat(e["time"].replace("Z", "+00:00")) + shift
+        e["time"] = t.strftime("%Y-%m-%dT%H:%M:%SZ")
+    ra = age_h if ref_age_h is None else ref_age_h
+    data["referenceTime"] = (base - timedelta(hours=ra)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    f = cache / "smhi.json"; f.write_text(json.dumps(data))
+    ts = time.time() - age_h * 3600
+    os.utime(f, (ts, ts))
+real_urlopen = n.urllib.request.urlopen
+def no_net(*a, **k):
+    raise OSError("SMHI nere")
+n.urllib.request.urlopen = no_net
+n.weather_summary = real_weather
+write_cache(5 * 24)
+check("5 dagar gammal cache + SMHI nere: prognos saknas", n.fetch_weather(c) == [] and n.weather_summary(c) is None)
+write_cache(2)
+check("2 h gammal cache + SMHI nere: cachen används", len(n.fetch_weather(c)) > 0 and n.weather_summary(c) is not None)
+write_cache(0.1, ref_age_h=30)
+check("nyskriven fil men gammalt innehåll (referenceTime 30 h) + SMHI nere: saknas", n.fetch_weather(c) == [])
+# gammal cache -> kanal 2/3 släpps via step
+c2_, d2 = c, d
+write_cache(5 * 24)
+sp = Path(c["state_file"]); r = FakeRelay()
+sp.write_text(json.dumps({"ch2_on": True, "ch2_changed": (datetime.now(TZ) - timedelta(hours=3)).isoformat()}))
+n.step(c, r, sp, test_spot=0.0)
+st = json.loads(sp.read_text())
+check("gammal cache: kanal 2 släpps", not r.level[2] and st["ch2_on"] is False, st.get("ch2_reason"))
+n.urllib.request.urlopen = real_urlopen
+
+# ---- DST: jämförelse i UTC
+real_fw = n.fetch_weather
+real_dt = n.datetime
+class FakeDT(datetime):
+    fixed = None
+    @classmethod
+    def now(cls, tz=None):
+        return cls.fixed.astimezone(tz) if tz else cls.fixed
+# 2026-10-25: 03:00 CEST -> 02:00 CET. Nu = 02:30 CET (fold=1, efter omställningen).
+now_dst = datetime(2026, 10, 25, 2, 30, tzinfo=TZ, fold=1)
+FakeDT.fixed = now_dst
+n.datetime = FakeDT
+# punkt 02:15 CEST (fold=0) ligger 75 min före nu -> ska inte räknas som "nu"
+p_before = datetime(2026, 10, 25, 2, 15, tzinfo=TZ, fold=0)
+p_now = datetime(2026, 10, 25, 2, 30, tzinfo=TZ, fold=1)
+series = [(p_before, 10.0), (p_now, 5.0)] + [(p_now + timedelta(hours=k), 5.0 - k) for k in range(1, 12)]
+n.fetch_weather = lambda c_: series
+w = n.weather_summary(cfg)
+check("DST: 'nu' är punkten efter omställningen (5 °C), inte 75 min tidigare", w is not None and w["now"] == 5.0, w and w["now"])
+n.fetch_weather = real_fw
+n.datetime = real_dt
+
+# ---- config-validering
+def invalid(mod):
+    c = json.loads(json.dumps(cfg)); c.update(mod)
+    try:
+        n.validate_config(c); return False
+    except ValueError:
+        return True
+check("config: standard är giltig", not invalid({}))
+check("config: cop 0 ogiltig", invalid({"cop": 0}))
+check("config: cop negativ ogiltig", invalid({"cop": -1}))
+check("config: dry_run som text ogiltig", invalid({"dry_run": "false"}))
+check("config: samma GPIO på två kanaler ogiltig", invalid({"gpio_pin_ch2": 17}))
+check("config: web_port 70000 ogiltig", invalid({"web_port": 70000}))
+check("config: okänd tariff ogiltig", invalid({"district_heating_tariff": "x"}))
+
+# ---- priscache rensas
+c, d = mkcfg("purge")
+cache = Path(c["cache_dir"]); cache.mkdir()
+old = cache / "2026-12-20_SE3.json"; old.write_text("[]")
+new = cache / "2026-12-27_SE3.json"; new.write_text("[]")
+sm = cache / "smhi.json"; sm.write_text("{}")
+ts = time.time() - 5 * 86400
+os.utime(old, (ts, ts)); os.utime(sm, (ts, ts))
+n.purge_price_cache(c)
+check("priscache: gammal prisfil rensad, ny kvar, smhi.json kvar", not old.exists() and new.exists() and sm.exists())
+
+# ---- rotation av soc_temp.csv
+real_csv = n.SOC_CSV_FILE
+n.SOC_CSV_FILE = TMP / "soc_temp.csv"
+n.SOC_CSV_FILE.write_text("tid,soc_temp_c,throttled\n2026-11-30T23:59:00+01:00,41.0,0x0\n")
+n.rotate_soc_csv(datetime(2026, 12, 1, 0, 1, tzinfo=TZ))
+check("csv-rotation: novemberfil skapad", (TMP / "soc_temp_2026-11.csv").exists() and not n.SOC_CSV_FILE.exists())
+n.SOC_CSV_FILE.write_text("tid,soc_temp_c,throttled\n2026-12-02T10:00:00+01:00,41.0,0x0\n")
+n.rotate_soc_csv(datetime(2026, 12, 3, 0, 1, tzinfo=TZ))
+check("csv-rotation: samma månad roteras inte", n.SOC_CSV_FILE.exists())
+n.SOC_CSV_FILE = real_csv
+
+# ---- html-escape
+c, d = mkcfg("html")
+sp = Path(c["state_file"])
+sp.write_text(json.dumps({"last_switch": "<script>x</script>", "last_check": "<b>y</b>"}))
+page = n.render_page(c, sp)
+check("html.escape på last_switch/last_check", "<script>x" not in page and "&lt;script&gt;x" in page and "<b>y</b>" not in page)
+
+# ---- web: bind-adress och anslutningstak
+import socket, threading, http.client
+def get(port):
+    c_ = http.client.HTTPConnection("127.0.0.1", port, timeout=10); c_.request("GET", "/"); rr = c_.getresponse(); rr.read(); c_.close(); return rr.status
+c, d = mkcfg("web")
+s0 = socket.socket(); s0.bind(("127.0.0.1", 0)); port = s0.getsockname()[1]; s0.close()
+c["web_port"] = port; c["web_bind"] = "127.0.0.1"; c["web_max_connections"] = 2
+n.urllib.request.urlopen = no_net
+n.start_web(c, Path(c["state_file"]))
+time.sleep(0.3)
+code = get(port)
+check("webb: svarar 200 på web_bind", code == 200, code)
+held = [socket.create_connection(("127.0.0.1", port)) for _ in range(2)]
+time.sleep(0.3)
+try:
+    resp = socket.create_connection(("127.0.0.1", port)); resp.settimeout(5)
+    data = resp.recv(100); resp.close()
+except OSError as exc:
+    data = b""
+check("webb: över anslutningstaket -> 503", b"503" in data, data[:40])
+for h_ in held: h_.close()
+time.sleep(0.2)
+code = get(port)
+check("webb: fungerar igen när anslutningar stängts", code == 200)
+n.urllib.request.urlopen = real_urlopen
+
+# ---- sd_notify
+import socket as sk
+ns = TMP / "notify.sock"
+srv = sk.socket(sk.AF_UNIX, sk.SOCK_DGRAM); srv.bind(str(ns)); srv.settimeout(2)
+os.environ["NOTIFY_SOCKET"] = str(ns)
+sent = n.sd_notify("WATCHDOG=1")
+try:
+    got = srv.recv(100)
+except Exception:
+    got = b""
+check("sd_notify skickar WATCHDOG=1", sent and got == b"WATCHDOG=1", got)
+del os.environ["NOTIFY_SOCKET"]
+check("sd_notify utan NOTIFY_SOCKET gör inget", n.sd_notify("READY=1") is False)
+srv.close()
+
+shutil.rmtree(TMP, ignore_errors=True)
 print("FAILS", fails)
 sys.exit(1 if fails else 0)

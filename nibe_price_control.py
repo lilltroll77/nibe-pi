@@ -12,8 +12,8 @@ Inställningar läses från config.json bredvid skriptet (eller --config).
 I dry_run-läge importeras/rörs GPIO aldrig.
 """
 from __future__ import annotations
-import argparse, json, logging, signal, sys, time, urllib.request
-from datetime import datetime, timedelta
+import argparse, json, logging, os, signal, socket, sys, time, urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -45,10 +45,14 @@ DEFAULTS = {
     "state_file": "~/nibe-pi/state.json",
     "cache_dir": "/tmp/nibe-price-cache",
     "web_port": 8080,                      # 0 = ingen webbsida
-    # Väderprognos (SMHI snow1g) – ENDAST VISNING, styr inget
+    "web_bind": "0.0.0.0",                 # adress som webbsidan lyssnar på (0.0.0.0 = hela LAN, 127.0.0.1 = bara Pi:n)
+    "web_max_connections": 8,              # högsta antal samtidiga webbanslutningar
+    # Väderprognos (SMHI snow1g) – styr kanal 2 och 3 (kurvjustering/blockering av värme)
     "weather_lat": 59.61,
     "weather_lon": 16.55,
     "weather_refresh_minutes": 60,
+    "weather_max_age_hours": 3,            # äldre cachad prognos (när SMHI inte svarar) räknas som saknad
+    "price_cache_keep_days": 3,            # prisfiler i cache_dir äldre än så rensas
     "weather_lead_hours": 6,               # golvvärme: titta ca 6 h framåt
     "weather_step1_delta_c": 4.0,          # |delta| >= 4 °C -> 1 steg
     "weather_step2_delta_c": 8.0,          # |delta| >= 8 °C -> 2 steg
@@ -84,7 +88,63 @@ def load_config(path: Path) -> dict:
     cfg = json.loads(json.dumps(DEFAULTS))
     if path.exists():
         cfg.update(json.loads(path.read_text(encoding="utf-8")))
+    validate_config(cfg)
     return cfg
+
+
+def validate_config(cfg: dict) -> None:
+    """Avbryter med ValueError om config har orimliga värden."""
+    errs = []
+
+    def num(key, lo=None, hi=None, strict_lo=False):
+        v = cfg.get(key)
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            errs.append(f"{key} måste vara ett tal (är {v!r})")
+            return
+        if lo is not None and (v <= lo if strict_lo else v < lo):
+            errs.append(f"{key} måste vara {'>' if strict_lo else '>='} {lo} (är {v})")
+        if hi is not None and v > hi:
+            errs.append(f"{key} måste vara <= {hi} (är {v})")
+
+    num("cop", 0, strict_lo=True)
+    for k in ("dry_run", "relay_active_low", "curve_ch2_enabled", "heatblock_ch3_enabled"):
+        if not isinstance(cfg.get(k), bool):
+            errs.append(f"{k} måste vara true eller false (är {cfg.get(k)!r})")
+    for k in ("hysteresis_kr_kwh", "min_switch_interval_minutes", "curve_ch2_min_on_minutes",
+              "curve_ch2_min_off_minutes", "heatblock_ch3_min_gap_minutes"):
+        num(k, 0)
+    for k in ("interval_seconds", "weather_refresh_minutes", "weather_max_age_hours", "weather_lead_hours",
+              "heatblock_ch3_max_minutes", "heatblock_ch3_max_minutes_per_24h", "price_cache_keep_days"):
+        num(k, 0, strict_lo=True)
+    num("web_port", 0, 65535)
+    num("web_max_connections", 1, 1000)
+    num("weather_lat", -90, 90)
+    num("weather_lon", -180, 180)
+    if not isinstance(cfg.get("web_bind"), str) or not cfg.get("web_bind"):
+        errs.append(f"web_bind måste vara en adress som text (är {cfg.get('web_bind')!r})")
+    pins = []
+    for k in ("gpio_pin", "gpio_pin_ch2", "gpio_pin_ch3"):
+        v = cfg.get(k)
+        if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= 27:
+            errs.append(f"{k} måste vara ett BCM-nummer 0-27 (är {v!r})")
+        else:
+            pins.append(v)
+    if len(pins) == 3 and len(set(pins)) != 3:
+        errs.append("gpio_pin, gpio_pin_ch2 och gpio_pin_ch3 måste vara olika")
+    if cfg.get("price_zone") not in ("SE1", "SE2", "SE3", "SE4"):
+        errs.append(f"price_zone måste vara SE1-SE4 (är {cfg.get('price_zone')!r})")
+    tariff = cfg.get("district_heating_tariff")
+    prices = cfg.get("district_heating_prices")
+    if not isinstance(prices, dict) or tariff not in prices:
+        errs.append(f"district_heating_tariff okänd (är {tariff!r})")
+    else:
+        try:
+            for m in range(1, 13):
+                float(prices[tariff][str(m)])
+        except Exception:
+            errs.append(f"district_heating_prices[{tariff!r}] saknar pris för någon månad 1-12")
+    if errs:
+        raise ValueError("Ogiltig config: " + "; ".join(errs))
 
 
 def dh_price(cfg: dict, now: datetime) -> float:
@@ -101,6 +161,22 @@ def el_total(cfg: dict, spot: float) -> float:
 
 def breakeven_spot(cfg: dict, dh: float) -> float:
     return (dh * cfg["cop"] - fixed_el_costs(cfg)) / (1 + cfg["vat_rate"]) - cfg["supplier_markup_ex_vat_kr_kwh"]
+
+
+def purge_price_cache(cfg: dict) -> None:
+    """Tar bort cachade prisfiler som är äldre än price_cache_keep_days (rör inte smhi.json)."""
+    cache = Path(cfg["cache_dir"])
+    limit = float(cfg.get("price_cache_keep_days", 3)) * 86400
+    try:
+        for f in cache.glob("*_SE?.json"):
+            try:
+                if time.time() - f.stat().st_mtime > limit:
+                    f.unlink()
+                    log.info("Rensade gammal prisfil %s", f.name)
+            except OSError:
+                pass
+    except OSError:
+        pass
 
 
 def fetch_prices(cfg: dict, now: datetime) -> list:
@@ -178,10 +254,34 @@ class Relay:
 
 
 def load_state(p: Path) -> dict:
-    try:
-        return json.loads(p.read_text())
-    except Exception:
+    if not p.exists():
         return {"block_compressor": False, "last_switch": None}
+    try:
+        st = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(st, dict):
+            raise ValueError("state är inte ett JSON-objekt")
+        return st
+    except Exception as exc:
+        log.warning("Kunde inte läsa %s (%s) – börjar om från standardläge: kanal 1 av, hålltider och "
+                    "kanal 3:s budget nollställs", p, exc)
+        try:
+            bad = p.with_name(p.name + ".corrupt")
+            os.replace(p, bad)
+            log.warning("Den trasiga filen sparades som %s", bad)
+        except OSError:
+            pass
+        return {"block_compressor": False, "last_switch": None}
+
+
+def save_state(p: Path, st: dict) -> None:
+    """Skriver state atomärt (tmp-fil + os.replace), så en krasch mitt i skrivningen inte ger en trasig fil."""
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(json.dumps(st, indent=2))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, p)
 
 
 def step(cfg: dict, relay: Relay, state_path: Path, test_spot: float | None = None,
@@ -203,14 +303,15 @@ def step(cfg: dict, relay: Relay, state_path: Path, test_spot: float | None = No
         except Exception as wexc:
             log.warning("Prognosfel: %s", wexc)
         try:
-            info = update_curve_channels(cfg, st, now, w)
+            # Prisfel -> kanal 1 släppt (ovan), så kanal 3 får användas.
+            info = update_curve_channels(cfg, st, now, w, ch1_on=False)
         except Exception as cexc:
             log.error("Kurvstyrning misslyckades (%s) – fail-safe: kanal 2 och 3 av", cexc)
             st["ch2_on"] = st["ch3_on"] = False
             info = {"ch2_on": False, "ch3_on": False, "ch2_reason": "fel", "ch3_reason": "fel"}
         relay.set_channel(2, bool(info["ch2_on"]), info.get("ch2_reason", ""))
         relay.set_channel(3, bool(info["ch3_on"]), info.get("ch3_reason", ""))
-        state_path.parent.mkdir(parents=True, exist_ok=True); state_path.write_text(json.dumps(st, indent=2))
+        save_state(state_path, st)
         return
     dh = dh_price(cfg, now)
     el = el_total(cfg, spot)
@@ -221,8 +322,8 @@ def step(cfg: dict, relay: Relay, state_path: Path, test_spot: float | None = No
     reason = "oförändrat"
     new = cur
     if want != cur:
-        last = st.get("last_switch")
-        if last and now - datetime.fromisoformat(last) < timedelta(minutes=cfg["min_switch_interval_minutes"]):
+        last = _parse(st.get("last_switch"))
+        if last and now - last < timedelta(minutes=cfg["min_switch_interval_minutes"]):
             reason = "minsta hålltid ej passerad"
         else:
             new = want; reason = "byter läge"
@@ -240,7 +341,7 @@ def step(cfg: dict, relay: Relay, state_path: Path, test_spot: float | None = No
     except Exception as exc:
         log.warning("Prognosfel: %s", exc)
     try:
-        info = update_curve_channels(cfg, st, now, w)
+        info = update_curve_channels(cfg, st, now, w, ch1_on=bool(new))
     except Exception as exc:
         log.error("Kurvstyrning misslyckades (%s) – fail-safe: kanal 2 och 3 av", exc)
         st["ch2_on"] = st["ch3_on"] = False
@@ -250,30 +351,66 @@ def step(cfg: dict, relay: Relay, state_path: Path, test_spot: float | None = No
     st.update(block_compressor=new, last_check=now.isoformat(), last_spot=spot, threshold_spot=round(be, 4))
     if new != cur:
         st["last_switch"] = now.isoformat()
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    state_path.write_text(json.dumps(st, indent=2))
+    save_state(state_path, st)
 
 
 SMHI_URL = "https://opendata-download-metfcst.smhi.se/api/category/snow1g/version/1/geotype/point/lon/{lon}/lat/{lat}/data.json"
 
 
+def _forecast_age_seconds(f: Path, raw: str) -> float:
+    """Ålder på en cachad prognos: äldsta av filens ändringstid och SMHI:s referenceTime/createdTime."""
+    now_ts = time.time()
+    ages = [now_ts - f.stat().st_mtime]
+    try:
+        d = json.loads(raw)
+        ref = d.get("referenceTime") or d.get("createdTime")
+        if ref:
+            ages.append(now_ts - datetime.fromisoformat(ref.replace("Z", "+00:00")).timestamp())
+    except Exception:
+        pass
+    return max(ages)
+
+
 def fetch_weather(cfg: dict) -> list:
-    """Returnerar [(datetime, temp)] från SMHI, cachat ca en timme. Tom lista vid fel."""
+    """Returnerar [(datetime, temp)] från SMHI, cachat ca en timme. Tom lista vid fel.
+
+    Om SMHI inte svarar används cachen bara om den är yngre än weather_max_age_hours,
+    annars räknas prognosen som saknad (kanal 2 och 3 släpps).
+    """
     cache = Path(cfg["cache_dir"]); cache.mkdir(parents=True, exist_ok=True)
     f = cache / "smhi.json"
     raw = None
     if f.exists() and time.time() - f.stat().st_mtime < cfg["weather_refresh_minutes"] * 60:
         raw = f.read_text()
+        try:
+            if _forecast_age_seconds(f, raw) > float(cfg["weather_max_age_hours"]) * 3600:
+                raw = None  # filen är nyskriven men innehållet är gammalt -> hämta nytt
+        except OSError:
+            raw = None
     if raw is None:
         try:
             url = SMHI_URL.format(lon=round(cfg["weather_lon"], 4), lat=round(cfg["weather_lat"], 4))
             req = urllib.request.Request(url, headers={"User-Agent": "nibe-f370-price-control/2.0"})
             with urllib.request.urlopen(req, timeout=15) as r:
                 raw = r.read().decode()
-            f.write_text(raw)
+            tmp = f.with_name(".smhi.json.tmp")
+            tmp.write_text(raw)
+            os.replace(tmp, f)
         except Exception as exc:
             log.warning("SMHI-prognos kunde inte hämtas (%s)", exc)
-            raw = f.read_text() if f.exists() else None
+            raw = None
+            if f.exists():
+                try:
+                    cached = f.read_text()
+                    age_h = _forecast_age_seconds(f, cached) / 3600
+                    if age_h <= float(cfg["weather_max_age_hours"]):
+                        raw = cached
+                        log.info("Använder cachad SMHI-prognos (%.1f h gammal)", age_h)
+                    else:
+                        log.warning("Cachad SMHI-prognos är %.1f h gammal (max %g h) – prognosen räknas som saknad, "
+                                    "kanal 2 och 3 släpps", age_h, float(cfg["weather_max_age_hours"]))
+                except OSError:
+                    pass
     if not raw:
         return []
     try:
@@ -291,7 +428,10 @@ def fetch_weather(cfg: dict) -> list:
 def weather_summary(cfg: dict, test_delta: float | None = None, test_outdoor: float | None = None) -> dict | None:
     ts = fetch_weather(cfg)
     now = datetime.now(TZ)
-    fut = [(t, v) for t, v in ts if t >= now - timedelta(minutes=30)] if ts else []
+    # Jämför tidpunkter i UTC, så att den dubbla timmen vid övergång till vintertid inte blir fel.
+    u = lambda d: d.astimezone(timezone.utc)
+    now_u = u(now)
+    fut = [(t, v) for t, v in ts if u(t) >= now_u - timedelta(minutes=30)] if ts else []
     if not fut:
         if test_delta is None:
             return None
@@ -299,9 +439,9 @@ def weather_summary(cfg: dict, test_delta: float | None = None, test_outdoor: fl
         t_now = 0.0 if test_outdoor is None else float(test_outdoor)
         fut = [(now, t_now)]
     t_now = fut[0][1]
-    avg = lambda h: (lambda xs: sum(xs) / len(xs) if xs else None)([v for t, v in fut if t <= now + timedelta(hours=h)])
+    avg = lambda h: (lambda xs: sum(xs) / len(xs) if xs else None)([v for t, v in fut if u(t) <= now_u + timedelta(hours=h)])
     lead = cfg["weather_lead_hours"]
-    t_lead = min(fut, key=lambda tv: abs((tv[0] - (now + timedelta(hours=lead))).total_seconds()))[1]
+    t_lead = min(fut, key=lambda tv: abs((u(tv[0]) - (now_u + timedelta(hours=lead))).total_seconds()))[1]
     d = t_lead - t_now
     if test_outdoor is not None:
         t_now = float(test_outdoor)
@@ -312,7 +452,7 @@ def weather_summary(cfg: dict, test_delta: float | None = None, test_outdoor: fl
     step = 2 if d <= -s2 else 1 if d <= -s1 else -2 if d >= s2 else -1 if d >= s1 else 0
     return {"now": t_now, "avg6": avg(6), "avg12": avg(12), "avg24": avg(24), "lead": lead,
             "t_lead": t_lead, "delta": d, "step": step,
-            "series": [(t, v) for t, v in fut if t <= now + timedelta(hours=48)]}
+            "series": [(t, v) for t, v in fut if u(t) <= now_u + timedelta(hours=48)]}
 
 
 
@@ -321,8 +461,12 @@ def _iso(dt: datetime | None) -> str | None:
 
 
 def _parse(v) -> datetime | None:
+    """Tolkar en ISO-tid. Saknas tidszon antas Europe/Stockholm, så jämförelser med 'now' aldrig ger TypeError."""
     try:
-        return datetime.fromisoformat(v) if v else None
+        if not v:
+            return None
+        d = datetime.fromisoformat(v)
+        return d if d.tzinfo is not None else d.replace(tzinfo=TZ)
     except Exception:
         return None
 
@@ -350,11 +494,12 @@ def _overlap_minutes(intervals: list, start: datetime, end: datetime, now: datet
     return tot
 
 
-def update_curve_channels(cfg: dict, st: dict, now: datetime, w: dict | None) -> dict:
+def update_curve_channels(cfg: dict, st: dict, now: datetime, w: dict | None, ch1_on: bool = False) -> dict:
     """Bestämmer önskat läge för kanal 2 (extern justering) och kanal 3 (blockera värme).
 
     w = vädersammanfattning med "delta" och "now", eller None om prognosen saknas.
     Returnerar dict med on/reason för varje kanal samt tider för kanal 3. Ändrar st.
+    ch1_on = kanal 1 (blockera kompressor) är till: då får kanal 3 varken slå till eller ligga kvar.
     """
     dry = bool(cfg["dry_run"])
     ch2 = bool(st.get("ch2_on"))
@@ -431,6 +576,8 @@ def update_curve_channels(cfg: dict, st: dict, now: datetime, w: dict | None) ->
             new3, r3 = False, "prognos saknas – fail-safe, blockeringen släpps"
         elif new2:
             new3, r3 = False, "kanal 2 är aktiv – blockeringen släpps"
+        elif ch1_on:
+            new3, r3 = False, "kanal 1 (blockera kompressor) är till – blockeringen släpps"
         elif outdoor < min_out:
             new3, r3 = False, f"ute {outdoor:.1f} °C < {min_out:g} °C – blockeringen släpps"
         elif not wants:
@@ -450,6 +597,8 @@ def update_curve_channels(cfg: dict, st: dict, now: datetime, w: dict | None) ->
             new3, r3 = False, f"ingen blockering: Δ {delta:+.1f} °C, gräns +{thr:g} °C"
         elif new2:
             new3, r3 = False, "kanal 2 är aktiv – kanal 3 blockerar inte"
+        elif ch1_on:
+            new3, r3 = False, "kanal 1 (blockera kompressor) är till – kanal 3 blockerar inte"
         elif outdoor < min_out:
             new3, r3 = False, f"ute {outdoor:.1f} °C < {min_out:g} °C – ingen blockering"
         elif last_end and _minutes(now, last_end) < gap:
@@ -465,6 +614,8 @@ def update_curve_channels(cfg: dict, st: dict, now: datetime, w: dict | None) ->
     # Sista skydd: aldrig båda samtidigt.
     if new2 and new3:
         new3, r3 = False, "kanal 2 är aktiv – kanal 3 blockerar inte"
+    if ch1_on and new3:
+        new3, r3 = False, "kanal 1 (blockera kompressor) är till – kanal 3 blockerar inte"
 
     # Bokför blockeringar
     if new3 and not ch3:
@@ -589,7 +740,7 @@ def render_channels(cfg: dict, st: dict) -> str:
 <tr><td>Kanal 3 blockerad idag</td><td colspan="3">{cell(c.get('ch3_today_min'))} min (senaste 24 h: {cell(c.get('ch3_24h_min'))} min, max {cfg['heatblock_ch3_max_minutes_per_24h']:g} min)</td></tr>
 <tr><td>Kanal 3 nästa tillåtna blockering</td><td colspan="3">{cell(c.get('ch3_next_allowed'))}</td></tr>
 </table>
-<p style="font-size:12px">{"Torrkörning: reläerna styrs inte, tabellen visar vad de skulle göra." if dry else "Live: läget är det som reläerna styrs till."} Kanal 2 och 3 är aldrig till samtidigt.</p>"""
+<p style="font-size:12px">{"Torrkörning: reläerna styrs inte, tabellen visar vad de skulle göra." if dry else "Live: läget är det som reläerna styrs till."} Kanal 2 och 3 är aldrig till samtidigt, och kanal 3 är aldrig till samtidigt som kanal 1.</p>"""
 
 
 
@@ -673,6 +824,7 @@ def soc_sample(write_csv: bool) -> None:
                 log.warning("Kunde inte spara max temperatur: %s", exc)
     if write_csv:
         try:
+            rotate_soc_csv(now)
             new = not SOC_CSV_FILE.exists()
             with SOC_CSV_FILE.open("a", encoding="utf-8") as f:
                 if new:
@@ -680,6 +832,33 @@ def soc_sample(write_csv: bool) -> None:
                 f.write(f"{now.isoformat(timespec='seconds')},{'' if t is None else f'{t:.1f}'},{thr or ''}\n")
         except Exception as exc:
             log.warning("Kunde inte skriva temperaturlogg: %s", exc)
+
+
+def rotate_soc_csv(now: datetime) -> None:
+    """Byter namn på soc_temp.csv till soc_temp_ÅÅÅÅ-MM.csv när månaden har bytts. Ingen data raderas."""
+    try:
+        if not SOC_CSV_FILE.exists():
+            return
+        with SOC_CSV_FILE.open(encoding="utf-8") as f:
+            f.readline()
+            first = f.readline().strip()
+        if not first:
+            return
+        t0 = datetime.fromisoformat(first.split(",", 1)[0])
+        if (t0.year, t0.month) == (now.year, now.month):
+            return
+        target = SOC_CSV_FILE.with_name(f"soc_temp_{t0:%Y-%m}.csv")
+        if target.exists():
+            # Lägg till i befintlig månadsfil (utan rubrikrad).
+            lines = SOC_CSV_FILE.read_text(encoding="utf-8").splitlines(keepends=True)[1:]
+            with target.open("a", encoding="utf-8") as f:
+                f.writelines(lines)
+            SOC_CSV_FILE.unlink()
+        else:
+            os.replace(SOC_CSV_FILE, target)
+        log.info("Temperaturloggen roterad till %s", target.name)
+    except Exception as exc:
+        log.warning("Kunde inte rotera temperaturloggen: %s", exc)
 
 
 def start_soc_monitor() -> None:
@@ -758,8 +937,8 @@ table{{border-collapse:collapse}}td{{padding:4px 10px;border-bottom:1px solid #d
 <tr><td>Värmekostnad värmepump (COP {cfg['cop']})</td><td><b>{f(hp)}</b> kr/kWh värme</td></tr>
 <tr><td>Fjärrvärme denna månad ({cfg['district_heating_tariff'].replace('_',' ')})</td><td><b>{dh:.3f}</b> kr/kWh</td></tr>
 <tr><td>Brytpunkt spotpris</td><td><b>{be:.3f}</b> kr/kWh exkl. moms</td></tr>
-<tr><td>Senaste omslag</td><td>{st.get('last_switch') or '–'}</td></tr>
-<tr><td>Senaste kontroll</td><td>{st.get('last_check') or '–'}</td></tr>
+<tr><td>Senaste omslag</td><td>{html.escape(str(st.get('last_switch') or '–'))}</td></tr>
+<tr><td>Senaste kontroll</td><td>{html.escape(str(st.get('last_check') or '–'))}</td></tr>
 </table>
 <h3>Spotpris idag/imorgon</h3>{svg or '<p>Inga priser</p>'}
 <p style="font-size:12px">Grönt = värmepump billigast, rött = fjärrvärme billigast. Morgondagens priser publiceras ca 13:00.</p>
@@ -769,8 +948,39 @@ table{{border-collapse:collapse}}td{{padding:4px 10px;border-bottom:1px solid #d
 <h3>Logg</h3><pre>{logs}</pre><p style="font-size:12px">Uppdateras varje minut · {now:%Y-%m-%d %H:%M}</p></body></html>"""
 
 
+class LimitedThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer med tak på antal samtidiga anslutningar och timeout per anslutning."""
+    daemon_threads = True
+
+    def __init__(self, addr, handler, max_connections: int = 8):
+        self._slots = threading.BoundedSemaphore(max_connections)
+        super().__init__(addr, handler)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
 def start_web(cfg: dict, state_path: Path) -> None:
     class H(BaseHTTPRequestHandler):
+        timeout = 15  # långsamma/hängande klienter släpps efter 15 s
+
         def do_GET(self):
             try:
                 body = render_page(cfg, state_path).encode()
@@ -781,9 +991,28 @@ def start_web(cfg: dict, state_path: Path) -> None:
             self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
         def log_message(self, *a):
             pass
-    srv = ThreadingHTTPServer(("0.0.0.0", int(cfg["web_port"])), H)
+    bind = str(cfg.get("web_bind", "0.0.0.0"))
+    srv = LimitedThreadingHTTPServer((bind, int(cfg["web_port"])), H, int(cfg.get("web_max_connections", 8)))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    log.info("Webbsida på port %d", cfg["web_port"])
+    log.info("Webbsida på %s port %d (max %d samtidiga anslutningar)", bind, cfg["web_port"],
+             int(cfg.get("web_max_connections", 8)))
+
+
+def sd_notify(msg: str) -> bool:
+    """Skickar ett meddelande till systemd (NOTIFY_SOCKET), t.ex. READY=1 eller WATCHDOG=1. Utan nytt beroende."""
+    addr = os.environ.get("NOTIFY_SOCKET")
+    if not addr:
+        return False
+    if addr.startswith("@"):
+        addr = "\0" + addr[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.connect(addr)
+            sock.sendall(msg.encode())
+        return True
+    except OSError as exc:
+        log.warning("sd_notify(%s) misslyckades: %s", msg, exc)
+        return False
 
 
 def main() -> int:
@@ -797,7 +1026,11 @@ def main() -> int:
     ap.add_argument("--test-outdoor", type=float, help="simulera aktuell utetemperatur (°C)")
     ap.add_argument("--show-thresholds", action="store_true")
     a = ap.parse_args()
-    cfg = load_config(a.config)
+    try:
+        cfg = load_config(a.config)
+    except Exception as exc:
+        log.error("Kan inte läsa config %s: %s", a.config, exc)
+        return 2
     if a.dry_run:
         cfg["dry_run"] = True
     if a.show_thresholds:
@@ -824,11 +1057,12 @@ def main() -> int:
     st0["ch2_on"] = False
     st0["ch3_on"] = False
     st0["ch3_started"] = None
-    sp.parent.mkdir(parents=True, exist_ok=True)
-    sp.write_text(json.dumps(st0, indent=2))
+    save_state(sp, st0)
     start_soc_monitor()
     if int(cfg.get("web_port", 0)):
         start_web(cfg, sp)
+    purge_price_cache(cfg)
+    sd_notify("READY=1")
     run = [True]
     def stop(*_):
         run[0] = False
@@ -840,9 +1074,13 @@ def main() -> int:
             except Exception as exc:
                 log.exception("Fel i styrsteget (%s) – fail-safe: alla reläer av", exc)
                 relay.all_off()
-            for _ in range(int(cfg["interval_seconds"])):
+            purge_price_cache(cfg)
+            sd_notify("WATCHDOG=1")
+            for i in range(int(cfg["interval_seconds"])):
                 if not run[0]:
                     break
+                if i and i % 60 == 0:
+                    sd_notify("WATCHDOG=1")
                 time.sleep(1)
     finally:
         log.info("Avslutar – alla reläer av (normal drift)")

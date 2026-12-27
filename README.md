@@ -9,8 +9,11 @@ Kanal 2 och 3 använder väderprognosen:
 ## Filer (på Pi:n i ~/nibe-pi/)
 - `nibe_price_control.py` – skriptet (styrning + webbsida)
 - `config.json` – inställningar
-- `state.json` – aktuellt läge och senaste omslag (skapas automatiskt)
-- `~/.config/systemd/user/nibe-price-control.service` – tjänsten
+- `state.json` – aktuellt läge och senaste omslag (skapas automatiskt, skrivs atomärt)
+- `relay_failsafe.py` – körs av tjänsten efter stopp/krasch och slår av reläpinnarna i live-läge
+- `soc_temp.csv` – logg över SoC-temperaturen, en rad per minut; roteras per månad till `soc_temp_ÅÅÅÅ-MM.csv`
+- `soc_temp_max.json` – högsta SoC-temperatur sedan senaste omstart
+- `~/.config/systemd/user/nibe-price-control.service` – tjänsten (mall: `nibe-price-control.service` i repot)
 
 ## Inställningar (config.json)
 | Nyckel | Värde | Källa |
@@ -25,8 +28,11 @@ Kanal 2 och 3 använder väderprognosen:
 | hysteresis_kr_kwh / min_switch_interval_minutes | 0.05 / 45 | skydd mot täta omslag, kanal 1 |
 | gpio_pin / relay_active_low | 17 / true | BCM 17 = fysisk pin 11, kanal 1 |
 | web_port | 8080 | webbsidan |
+| web_bind | 0.0.0.0 | adress som webbsidan lyssnar på; `127.0.0.1` = bara på Pi:n. Sidan har ingen inloggning |
+| web_max_connections | 8 | högsta antal samtidiga webbanslutningar, fler får 503 |
 | weather_lat / weather_lon | 59.61 / 16.55 | Västerås, SMHI-prognos |
 | weather_refresh_minutes | 60 | hur ofta prognosen hämtas |
+| weather_max_age_hours | 3 | om SMHI inte svarar används cachad prognos bara om den är yngre än så, annars räknas prognosen som saknad |
 | weather_lead_hours | 6 | hur långt fram förslaget tittar (golvvärme) |
 | weather_step1_delta_c / weather_step2_delta_c | 4 / 8 | Δ-gränser för ±1 / ±2 steg i det visade förslaget |
 | gpio_pin_ch2 / gpio_pin_ch3 | 27 / 22 | BCM 27 = pin 13 (IN2), BCM 22 = pin 15 (IN3) |
@@ -53,7 +59,7 @@ brytpunkt spot = (fjärrvärmepris × COP − elnät − skatt) / 1,25 − påsl
 Brytpunkt (exkl. moms, COP 2,8): vinter 1,59 kr, vår/höst 1,08 kr, sommar negativ (fjärrvärme nästan alltid). Med flödesavgift: 1,39 / 1,00 / negativ. Visa alla: `python3 ~/nibe-pi/nibe_price_control.py --show-thresholds`
 
 ## Webbsida
-http://192.168.1.158:8080 – läge, spotpris, VP-kostnad vs fjärrvärme, senaste omslag, diagram idag/imorgon med brytpunktslinje, väderprognos, tabellen **Reläkanaler** och logg. Uppdateras varje minut, bara läsning, inga styrknappar.
+http://<pi-ip>:8080 – läge, spotpris, VP-kostnad vs fjärrvärme, senaste omslag, diagram idag/imorgon med brytpunktslinje, väderprognos, tabellen **Reläkanaler** och logg. Uppdateras varje minut, bara läsning, inga styrknappar.
 
 Tabellen Reläkanaler visar för kanal 1, 2 och 3 läget **av**, **till** eller **skulle slå till i torrkörning**, plus orsaken. För kanal 3 visas också hur länge värmen har varit blockerad idag (sedan midnatt) och när nästa blockering tidigast är tillåten.
 
@@ -67,9 +73,9 @@ F370 har bara ett värde för extern justering, så kanal 2 är antingen av elle
 
 Kanal 2 släpper först när Δ har gått över −3 °C, och den ligger till minst 45 min och av minst 45 min. Det minskar täta omslag runt gränsen.
 
-Kanal 3 blockerar högst 45 min per gång, väntar minst 2 h efter att en blockering slutat, och blockerar högst 2 h sammanlagt under de senaste 24 h. Den blockerar inte om utetemperaturen enligt prognosen är under −5 °C, och inte medan kanal 2 är till. Kanal 2 och 3 är aldrig till samtidigt. Om prognosen slutar visa varmare släpps blockeringen direkt. Kontrollen görs var 5:e minut (`interval_seconds`), så en blockering kan bli upp till ungefär 5 min längre än 45 min.
+Kanal 3 blockerar högst 45 min per gång, väntar minst 2 h efter att en blockering slutat, och blockerar högst 2 h sammanlagt under de senaste 24 h. Den blockerar inte om utetemperaturen enligt prognosen är under −5 °C, och inte medan kanal 2 är till. Kanal 2 och 3 är aldrig till samtidigt. Kanal 3 slår inte heller till, och släpps om den är till, medan kanal 1 (blockera kompressor) är till. Om prognosen slutar visa varmare släpps blockeringen direkt. Kontrollen görs var 5:e minut (`interval_seconds`), så en blockering kan bli upp till ungefär 5 min längre än 45 min.
 
-Om prognosen saknas släpps kanal 2 och 3 (normal drift).
+Om prognosen saknas släpps kanal 2 och 3 (normal drift). Om SMHI inte svarar används den cachade prognosen bara om den är högst `weather_max_age_hours` (3 h) gammal, räknat på både filens ändringstid och prognosens `referenceTime`. En äldre cache räknas som saknad prognos.
 
 I torrkörning loggas och visas vad kanal 2 och 3 **skulle** göra. Pinnarna rörs inte. Kanal 1 beter sig som tidigare i torrkörning.
 
@@ -84,12 +90,16 @@ python3 ~/nibe-pi/nibe_price_control.py --dry-run --test-forecast-delta 6 --test
 ## Felsäkert
 Vid start och vid avslut (SIGTERM, t.ex. `systemctl --user restart`, eller fel) släpps alla tre reläer: av betyder att pinnen är hög när `relay_active_low` är true.
 
+Om tjänsten dödas med SIGKILL eller kraschar kör systemd `relay_failsafe.py` (`ExecStopPost`), som slår av alla tre reläpinnar i live-läge. I torrkörning rörs pinnarna inte. Tjänsten körs med `Type=notify` och `WatchdogSec=900`: skriptet skickar `WATCHDOG=1` varje styrvarv, och systemd startar om det om det slutar svara.
+
+`state.json` skrivs atomärt (temporär fil + `os.replace`). Om filen ändå är trasig loggas en varning och den sparas som `state.json.corrupt`. Config kontrolleras vid start, t.ex. att `cop` > 0; vid fel avslutas skriptet med felkod 2.
+
 Koppla varje kanal på reläets **COM och NO**. Ett relä som inte är draget har då öppen kontakt, och F370 går normalt om Pi:n dör eller tappar strömmen.
 
 **Vid uppstart:** GPIO-pinnarna är ingångar tills skriptet startar. De flesta reläkort med aktiv låg ingång har pull-up, så reläet är oftast av under den tiden, men det är inte garanterat. Titta att inget relä drar när Pi:n startar om.
 
 ## Tjänsten
-Installerad som **användartjänst** (ingen sudo behövs): `~/.config/systemd/user/nibe-price-control.service`. Linger är påslaget (`loginctl enable-linger mikael`), så den startar vid boot utan inloggning. Skapa **inte** någon `/etc/systemd/system/nibe-price-control.service` – då körs skriptet dubbelt och båda försöker styra samma GPIO.
+Installerad som **användartjänst** (ingen sudo behövs): `~/.config/systemd/user/nibe-price-control.service`. Linger är påslaget (`loginctl enable-linger $USER`), så den startar vid boot utan inloggning. Skapa **inte** någon `/etc/systemd/system/nibe-price-control.service` – då körs skriptet dubbelt och båda försöker styra samma GPIO.
 
 ```bash
 systemctl --user status nibe-price-control
@@ -109,6 +119,12 @@ Varje relä: COM + NO till de två plintarna för sin AUX. 5 V (pin 2) till rel�
 ## Gå live när reläerna är inkopplade
 1. Koppla enligt tabellen ovan. Strömlöst, gärna av elektriker. Kontakterna ska vara potentialfria.
 2. Meny 5.4: AUX1 = Blockera kompressor, AUX2 = extern justering, AUX3 = extern blockering av värme. Meny 1.9.2: sätt extern justering till +2. Kontrollera meny 3.3/5.1.12 att elpatronen inte går in när kompressorn blockeras.
-3. `sudo apt install -y python3-gpiozero python3-lgpio` och `sudo usermod -aG gpio mikael` (logga ut/in). Redan gjort om klicktestet fungerade.
+3. `sudo apt install -y python3-gpiozero python3-lgpio` och `sudo usermod -aG gpio $USER` (logga ut/in). Redan gjort om klicktestet fungerade.
 4. Sätt `"dry_run": false` i config.json och `systemctl --user restart nibe-price-control`.
 5. Testa kanal 1: `python3 ~/nibe-pi/nibe_price_control.py --test-price 3.0` ska klicka reläet och pumpen visa blockerad kompressor. Gör bara detta när du vill att reläet faktiskt ska dra.
+
+## Tester
+```bash
+python3 tests/test_curve.py
+```
+Testerna kör kurvstyrningen för kanal 2 och 3, spärren mellan kanal 1 och 3, hysteres och hålltid för kanal 1, prisfel, trasig state.json, gammal vädercache, sommar-/vintertid, config-validering, rensning och rotation av loggar, webbsidans anslutningstak och sd_notify. De använder bara temporära kataloger och rör inte GPIO.
