@@ -118,7 +118,14 @@ class FakeRelay:
     def set_channel(self, ch, on, reason=""):
         self.level[ch] = bool(on)
     def all_off(self):
-        self.level = {1: False, 2: False, 3: False}
+        self.level = {1: False, 2: False, 3: False, 4: False}
+    def apply(self, want, reasons=None):
+        for ch, v in want.items():
+            if ch == 1:
+                self.set(v)
+            else:
+                self.set_channel(ch, v)
+        self.level.setdefault(4, False)
 
 def mkcfg(name):
     c = json.loads(json.dumps(cfg))
@@ -365,6 +372,165 @@ check("sd_notify skickar WATCHDOG=1", sent and got == b"WATCHDOG=1", got)
 del os.environ["NOTIFY_SOCKET"]
 check("sd_notify utan NOTIFY_SOCKET gör inget", n.sd_notify("READY=1") is False)
 srv.close()
+
+# ---- manuell styrning
+class RecRelay(n.Relay):
+    """Riktig Relay i torrkörning som dessutom sparar ordningen på ändringarna."""
+    def __init__(self, c):
+        super().__init__(c)
+        self.hist = []
+    def set(self, block):
+        super().set(block); self.hist.append((1, bool(block)))
+    def set_channel(self, ch, on, reason=""):
+        super().set_channel(ch, on, reason); self.hist.append((ch, bool(on)))
+
+def lv(r):
+    return tuple(bool(r.level.get(c)) for c in (1, 2, 3, 4))
+
+c, d = mkcfg("manual")
+sp = Path(c["state_file"])
+r = RecRelay(c)
+n.BREAK_BEFORE_MAKE_SECONDS = 0
+
+# auto: knappar vägras
+sp.write_text(json.dumps({"mode": "auto"}))
+ok, msg = n.manual_toggle(c, r, sp, 2)
+check("auto: reläknapp vägras", not ok and lv(r) == (False,)*4, msg)
+
+# byt till manuell: läget behålls
+r.level.update({1: False, 2: True, 3: False, 4: False})
+msg = n.set_mode(c, r, sp, True)
+st = json.loads(sp.read_text())
+check("till manuell: läge sparat och reläer kvar", st["mode"] == "manual" and lv(r) == (False, True, False, False), (msg, lv(r)))
+
+# CH3 på medan CH2 på: CH2 släpps först
+r.hist.clear()
+ok, msg = n.manual_toggle(c, r, sp, 3)
+check("manuell: CH3 till släpper CH2 först", ok and lv(r) == (False, False, True, False) and r.hist.index((2, False)) < r.hist.index((3, True)), (msg, r.hist))
+# CH2 på medan CH3 på
+r.hist.clear()
+ok, msg = n.manual_toggle(c, r, sp, 2)
+check("manuell: CH2 till släpper CH3 först", ok and lv(r) == (False, True, False, False) and r.hist.index((3, False)) < r.hist.index((2, True)), (msg, r.hist))
+# CH4 oberoende
+ok, msg = n.manual_toggle(c, r, sp, 4)
+check("manuell: CH4 till, påverkar inte CH2", ok and lv(r) == (False, True, False, True), (msg, lv(r)))
+ok, msg = n.manual_toggle(c, r, sp, 4)
+check("manuell: CH4 av igen", ok and not r.level[4])
+
+# CH1 till medan CH3 till -> CH3 släpps
+n.manual_toggle(c, r, sp, 2)   # CH2 av
+ok, msg = n.manual_toggle(c, r, sp, 3)
+check("förbered: CH3 till", lv(r) == (False, False, True, False), lv(r))
+ok, msg = n.manual_toggle(c, r, sp, 1)
+check("manuell: CH1 till släpper CH3", ok and lv(r) == (True, False, False, False), (msg, lv(r)))
+ok, msg = n.manual_toggle(c, r, sp, 3)
+st = json.loads(sp.read_text())
+check("manuell: CH3 vägras medan CH1 är till", (not ok) and lv(r) == (True, False, False, False) and "CH1" in msg, msg)
+check("vägran visas i state", "CH1" in st.get("manual_message", ""), st.get("manual_message"))
+page = n.render_page(c, sp)
+check("sidan visar vägran och MANUELL", "Slå av CH1 först" in page and "MANUELL REGLERING" in page)
+check("sidan har 5 formulär (4 reläer + läge)", page.count('<form method="post"') == 5, page.count('<form method="post"'))
+check("knappar aktiva i manuellt läge", "disabled" not in page.split("<h3>Styrning</h3>")[1].split("</p>")[0])
+n.manual_toggle(c, r, sp, 1)  # CH1 av
+
+# persistens: manuella lägen sparas
+n.manual_toggle(c, r, sp, 2)
+n.manual_toggle(c, r, sp, 4)
+st = json.loads(sp.read_text())
+check("manuella lägen sparade i state.json", st["mode"] == "manual" and st["manual_outputs"] == {"1": False, "2": True, "3": False, "4": True}, st.get("manual_outputs"))
+check("inga tmp-filer kvar efter manuell åtgärd", not list(d.glob(".state*tmp")))
+# omstart: ny Relay (alla av), återställ
+r2 = RecRelay(c)
+n.restore_after_start(c, r2, sp)
+check("omstart i manuellt läge återställer reläerna", lv(r2) == (False, True, False, True), lv(r2))
+# styrsteget i manuellt läge ändrar inte reläerna
+fc["delta"] = 6.0
+n.step(c, r2, sp, test_spot=5.0)
+check("manuellt läge: styrsteget rör inte reläerna", lv(r2) == (False, True, False, True), lv(r2))
+
+# tillbaka till auto: styrningen tar över direkt
+st = json.loads(sp.read_text()); st["block_compressor"] = False; st["last_switch"] = None; sp.write_text(json.dumps(st))
+real_ws = n.weather_summary
+n.weather_summary = lambda cfg_, td=None, to=None: {"now": 0.0, "lead": 6, "t_lead": -6.0, "delta": -6.0, "step": 1,
+                                                     "avg6": None, "avg12": None, "avg24": None, "series": []}
+real_cs2 = n.current_spot
+n.current_spot = lambda cfg_, now_: (0.0, "TEST")
+msg = n.set_mode(c, r2, sp, False)
+n.weather_summary = real_ws
+n.current_spot = real_cs2
+st = json.loads(sp.read_text())
+check("till auto: läge auto", st["mode"] == "auto", msg)
+check("till auto: automatikens beslut tillämpas direkt (kallare -> CH2 till, CH4 av)", lv(r2) == (False, True, False, False), lv(r2))
+page = n.render_page(c, sp)
+check("sidan visar AUTOMATISK och grå knappar", "AUTOMATISK REGLERING" in page and page.count(" disabled") == 4, page.count(" disabled"))
+
+# auto: CH2/CH3 bryt-före-slut i apply
+r3 = RecRelay(c)
+r3.level[3] = True
+r3.hist.clear()
+r3.apply({2: True, 3: False})
+check("auto apply: CH3 av före CH2 till", r3.hist.index((3, False)) < r3.hist.index((2, True)), r3.hist)
+r3.hist.clear()
+r3.apply({2: True, 3: True})
+check("apply: CH2 och CH3 begärda samtidigt -> CH3 av", r3.level[2] and not r3.level[3])
+r3.level[1] = True
+r3.apply({3: True})
+check("apply: CH3 begärd medan CH1 till -> CH3 av", not r3.level[3])
+
+# återställning med ogiltiga sparade lägen (2 och 3 till)
+sp.write_text(json.dumps({"mode": "manual", "manual_outputs": {"1": False, "2": True, "3": True, "4": False}}))
+r4 = RecRelay(c)
+n.restore_after_start(c, r4, sp)
+check("omstart: sparade lägen med CH2+CH3 till -> CH3 av", lv(r4) == (False, True, False, False), lv(r4))
+
+# ---- POST-hantering
+c, d = mkcfg("post")
+sp = Path(c["state_file"])
+s0 = socket.socket(); s0.bind(("127.0.0.1", 0)); port2 = s0.getsockname()[1]; s0.close()
+c["web_port"] = port2; c["web_bind"] = "127.0.0.1"
+rp = RecRelay(c)
+n.CTRL = {"relay": rp}
+sp.write_text(json.dumps({"mode": "auto"}))
+n.urllib.request.urlopen = no_net
+n.start_web(c, sp)
+time.sleep(0.3)
+def req(method, path, body=None, headers=None):
+    cc = http.client.HTTPConnection("127.0.0.1", port2, timeout=10)
+    cc.request(method, path, body=body, headers=headers or {})
+    rr = cc.getresponse(); data = rr.read(); st_ = rr.status; cc.close()
+    return st_, data
+F = {"Content-Type": "application/x-www-form-urlencoded"}
+st_, page = req("GET", "/")
+check("POST-test: GET / 200 med 5 knappar", st_ == 200 and page.count(b'<form method="post"') == 5)
+st_, _ = req("GET", "/relay?ch=2")
+check("GET /relay ändrar inget", json.loads(sp.read_text()).get("mode") == "auto" and lv(rp) == (False,)*4)
+st_, _ = req("POST", "/relay", "ch=2", F)
+check("POST CH2 i auto: ignoreras", st_ == 303 and lv(rp) == (False,)*4, st_)
+st_, _ = req("POST", "/mode", "mode=manual", F)
+check("POST läge -> manuell", st_ == 303 and json.loads(sp.read_text())["mode"] == "manual", st_)
+st_, _ = req("POST", "/relay", "ch=3", F)
+check("POST CH3 i manuell -> CH3 till", lv(rp) == (False, False, True, False), lv(rp))
+st_, _ = req("POST", "/relay", "ch=2", F)
+check("POST CH2 -> CH2 till, CH3 av", lv(rp) == (False, True, False, False), lv(rp))
+st_, _ = req("POST", "/relay", "ch=4", F)
+check("POST CH4 -> CH4 till", rp.level[4] is True, lv(rp))
+st_, _ = req("POST", "/relay", "ch=1", F)
+check("POST CH1 -> CH1 till", rp.level[1] is True, lv(rp))
+st_, _ = req("POST", "/relay", "ch=3", F)
+check("POST CH3 medan CH1 till -> vägras", lv(rp) == (True, True, False, True), lv(rp))
+st_, _ = req("POST", "/relay", "ch=9", F)
+check("POST okänd kanal -> 400", st_ == 400, st_)
+st_, _ = req("POST", "/relay", "ch=4", dict(F, Origin="http://evil.example"))
+check("POST med främmande Origin -> 403, inget ändras", st_ == 403 and rp.level[4] is True, st_)
+st_, _ = req("POST", "/mode", "mode=auto", F)
+stj = json.loads(sp.read_text())
+check("POST läge -> auto", st_ == 303 and stj["mode"] == "auto", st_)
+check("efter auto: CH4 av", rp.level[4] is False, lv(rp))
+n.urllib.request.urlopen = real_urlopen
+
+# config: ch4
+check("config: gpio_pin_ch4 standard 23", n.DEFAULTS["gpio_pin_ch4"] == 23)
+check("config: CH4 på samma pin som CH3 ogiltig", invalid({"gpio_pin_ch4": 22}))
 
 shutil.rmtree(TMP, ignore_errors=True)
 print("FAILS", fails)

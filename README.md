@@ -36,6 +36,7 @@ Kanal 2 och 3 använder väderprognosen:
 | weather_lead_hours | 6 | hur långt fram förslaget tittar (golvvärme) |
 | weather_step1_delta_c / weather_step2_delta_c | 4 / 8 | Δ-gränser för ±1 / ±2 steg i det visade förslaget |
 | gpio_pin_ch2 / gpio_pin_ch3 | 27 / 22 | BCM 27 = pin 13 (IN2), BCM 22 = pin 15 (IN3) |
+| gpio_pin_ch4 | 23 | BCM 23 = pin 16 (IN4), CH4, styrs bara manuellt |
 | curve_ch2_enabled / heatblock_ch3_enabled | true / true | slå av en kanal genom att sätta false |
 | f370_extern_justering_steps | 2 | värdet du ställer i F370 meny 1.9.2, bara för visning |
 | curve_ch2_on_delta_c | 4.0 | kanal 2 slår till när Δ ≤ −4 °C (förslaget +1 eller +2) |
@@ -59,7 +60,7 @@ brytpunkt spot = (fjärrvärmepris × COP − elnät − skatt) / 1,25 − påsl
 Brytpunkt (exkl. moms, COP 2,8): vinter 1,59 kr, vår/höst 1,08 kr, sommar negativ (fjärrvärme nästan alltid). Med flödesavgift: 1,39 / 1,00 / negativ. Visa alla: `python3 ~/nibe-pi/nibe_price_control.py --show-thresholds`
 
 ## Webbsida
-http://<pi-ip>:8080 – läge, spotpris, VP-kostnad vs fjärrvärme, senaste omslag, diagram idag/imorgon med brytpunktslinje, väderprognos, tabellen **Reläkanaler** och logg. Uppdateras varje minut, bara läsning, inga styrknappar.
+http://<pi-ip>:8080 – läge, spotpris, VP-kostnad vs fjärrvärme, senaste omslag, diagram idag/imorgon med brytpunktslinje, väderprognos, tabellen **Reläkanaler** och logg. Uppdateras varje minut. Sidan har knappar för manuell styrning, se nedan.
 
 Tabellen Reläkanaler visar för kanal 1, 2 och 3 läget **av**, **till** eller **skulle slå till i torrkörning**, plus orsaken. För kanal 3 visas också hur länge värmen har varit blockerad idag (sedan midnatt) och när nästa blockering tidigast är tillåten.
 
@@ -128,3 +129,22 @@ Varje relä: COM + NO till de två plintarna för sin AUX. 5 V (pin 2) till rel�
 python3 tests/test_curve.py
 ```
 Testerna kör kurvstyrningen för kanal 2 och 3, spärren mellan kanal 1 och 3, hysteres och hålltid för kanal 1, prisfel, trasig state.json, gammal vädercache, sommar-/vintertid, config-validering, rensning och rotation av loggar, webbsidans anslutningstak och sd_notify. De använder bara temporära kataloger och rör inte GPIO.
+
+## Manuell styrning
+Under **Styrning** på webbsidan finns fem knappar: **CH1**, **CH2**, **CH3**, **CH4** och en knapp som byter mellan **automatisk** och **manuell** reglering. Läget visas tydligt som AUTOMATISK REGLERING eller MANUELL REGLERING. Knapparna skickar POST (GET ändrar inget) och fungerar utan JavaScript.
+
+- Reläknapparna fungerar bara i manuellt läge. I automatiskt läge är de grå och tryck ignoreras.
+- Varje reläknapp växlar sin kanal (till/av). Ändringen görs direkt när knappen trycks.
+- När man byter till manuell reglering står reläerna kvar som de var.
+- När man byter tillbaka till automatisk reglering körs styrningen direkt, utan att vänta på nästa 5-minutersvarv. CH4 slås då av, eftersom CH4 bara styrs manuellt.
+- I manuellt läge gäller inte kanal 1:s minsta hålltid (`min_switch_interval_minutes`); knappen är ditt direkta beslut.
+- Läget och de manuella relälägena sparas i `state.json` (atomärt). Startar tjänsten om i manuellt läge återställs reläerna till de sparade lägena. I automatiskt läge börjar alla reläer av och styrningen bestämmer sedan.
+- Varje knapptryck och varje lägesbyte loggas.
+
+Spärrar (tillståndsmaskin), både manuellt och automatiskt:
+- **CH2 och CH3 är antingen/eller.** Slås den ena till släpps den andra först (bryt-före-slut, med 0,2 s paus), så de är aldrig till samtidigt.
+- **CH3 kan inte slås till medan CH1 är till.** I manuellt läge vägras trycket och sidan visar "CH3 kan inte slås till medan CH1 är till. Slå av CH1 först."
+- **Slås CH1 till medan CH3 är till släpps CH3** (CH3 släpps innan CH1 slås till).
+- CH4 har inga spärrar.
+
+I manuellt läge fortsätter styrningen att räkna och visa vad automatiken skulle göra, men reläerna ändras bara av knapparna.

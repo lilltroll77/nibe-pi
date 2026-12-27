@@ -59,6 +59,7 @@ DEFAULTS = {
     # Kanal 2: extern justering (höjer kurvan), kanal 3: extern blockering av värme
     "gpio_pin_ch2": 27,                    # BCM 27 = fysisk pin 13, IN2
     "gpio_pin_ch3": 22,                    # BCM 22 = fysisk pin 15, IN3
+    "gpio_pin_ch4": 23,                    # BCM 23 = fysisk pin 16, IN4 (CH4, ingen funktion i auto ännu)
     "curve_ch2_enabled": True,
     "heatblock_ch3_enabled": True,
     "f370_extern_justering_steps": 2,      # värdet i F370 meny 1.9.2, endast för visning
@@ -123,14 +124,14 @@ def validate_config(cfg: dict) -> None:
     if not isinstance(cfg.get("web_bind"), str) or not cfg.get("web_bind"):
         errs.append(f"web_bind måste vara en adress som text (är {cfg.get('web_bind')!r})")
     pins = []
-    for k in ("gpio_pin", "gpio_pin_ch2", "gpio_pin_ch3"):
+    for k in ("gpio_pin", "gpio_pin_ch2", "gpio_pin_ch3", "gpio_pin_ch4"):
         v = cfg.get(k)
         if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= 27:
             errs.append(f"{k} måste vara ett BCM-nummer 0-27 (är {v!r})")
         else:
             pins.append(v)
-    if len(pins) == 3 and len(set(pins)) != 3:
-        errs.append("gpio_pin, gpio_pin_ch2 och gpio_pin_ch3 måste vara olika")
+    if len(pins) == 4 and len(set(pins)) != 4:
+        errs.append("gpio_pin, gpio_pin_ch2, gpio_pin_ch3 och gpio_pin_ch4 måste vara olika")
     if cfg.get("price_zone") not in ("SE1", "SE2", "SE3", "SE4"):
         errs.append(f"price_zone måste vara SE1-SE4 (är {cfg.get('price_zone')!r})")
     tariff = cfg.get("district_heating_tariff")
@@ -205,15 +206,23 @@ def current_spot(cfg: dict, now: datetime):
     raise LookupError("inget prisintervall för nu")
 
 
+BREAK_BEFORE_MAKE_SECONDS = 0.2   # paus mellan att kanal 2/3 släpps och den andra slås till
+CTRL_LOCK = threading.RLock()     # skyddar reläer och state mellan styrloopen och webbknapparna
+WAKE = threading.Event()         # väcker styrloopen direkt, t.ex. när man går tillbaka till auto
+
+
 class Relay:
-    """Tre reläkanaler. I dry_run importeras/rörs GPIO aldrig."""
-    NAMES = {1: "kanal 1 kompressorblockering", 2: "kanal 2 extern justering", 3: "kanal 3 blockera värme"}
+    """Fyra reläkanaler. I dry_run importeras/rörs GPIO aldrig (level håller ändå reda på läget)."""
+    NAMES = {1: "kanal 1 kompressorblockering", 2: "kanal 2 extern justering", 3: "kanal 3 blockera värme",
+             4: "kanal 4 (CH4)"}
+    CHANNELS = (1, 2, 3, 4)
 
     def __init__(self, cfg: dict, initial: bool = False):
         self.dry = cfg["dry_run"]
-        self.pins = {1: int(cfg["gpio_pin"]), 2: int(cfg["gpio_pin_ch2"]), 3: int(cfg["gpio_pin_ch3"])}
+        self.pins = {1: int(cfg["gpio_pin"]), 2: int(cfg["gpio_pin_ch2"]), 3: int(cfg["gpio_pin_ch3"]),
+                     4: int(cfg.get("gpio_pin_ch4", 23))}
         self.dev: dict = {}
-        self.level = {1: False, 2: False, 3: False}
+        self.level = {1: False, 2: False, 3: False, 4: False}
         if not self.dry:
             from gpiozero import OutputDevice  # importeras bara i live-läge
             for ch, pin in self.pins.items():
@@ -224,6 +233,7 @@ class Relay:
     def set(self, block: bool):
         txt = "SLUTET (blockera kompressor)" if block else "ÖPPET (normal drift)"
         if self.dry:
+            self.level[1] = bool(block)
             log.info("[DRY-RUN] GPIO %d skulle sättas %s", self.pins[1], txt)
         else:
             self.dev[1].on() if block else self.dev[1].off()
@@ -233,6 +243,7 @@ class Relay:
     def set_channel(self, ch: int, on: bool, reason: str = ""):
         word = "TILL" if on else "AV"
         if self.dry:
+            self.level[ch] = bool(on)
             log.info("[DRY-RUN] GPIO %d (%s) skulle sättas %s%s", self.pins[ch], self.NAMES[ch], word,
                      f" – {reason}" if reason else "")
         else:
@@ -241,10 +252,44 @@ class Relay:
             log.info("GPIO %d (%s) satt %s%s", self.pins[ch], self.NAMES[ch], word, f" – {reason}" if reason else "")
 
     def all_off(self):
-        for ch in (1, 2, 3):
+        for ch in self.CHANNELS:
             if ch in self.dev:
                 self.dev[ch].off()
-                self.level[ch] = False
+            self.level[ch] = False
+
+    def apply(self, want: dict, reasons: dict | None = None) -> None:
+        """Sätter kanalerna till want {kanal: till/av}. Kanaler som saknas i want lämnas orörda.
+
+        Bryt-före-slut: alla kanaler som ska av slås av först, sedan slås de som ska till på.
+        Kanal 2 och 3 slås aldrig till samtidigt (om båda begärs vinner kanal 2), och kanal 3
+        slås aldrig till medan kanal 1 är till.
+        """
+        reasons = reasons or {}
+        want = {ch: bool(v) for ch, v in want.items()}
+        if want.get(2) and want.get(3):
+            log.error("Kanal 2 och 3 begärdes till samtidigt – kanal 3 hålls av")
+            want[3] = False
+        ch1_after = want.get(1, self.level[1])
+        if want.get(3) and ch1_after:
+            log.error("Kanal 3 begärdes till medan kanal 1 är till – kanal 3 hålls av")
+            want[3] = False
+        turned_off_23 = False
+        for ch in self.CHANNELS:
+            if ch in want and not want[ch] and self.level[ch]:
+                if ch == 1:
+                    self.set(False)
+                else:
+                    self.set_channel(ch, False, reasons.get(ch, ""))
+                if ch in (2, 3):
+                    turned_off_23 = True
+        for ch in self.CHANNELS:
+            if want.get(ch) and not self.level[ch]:
+                if ch in (2, 3) and turned_off_23:
+                    time.sleep(BREAK_BEFORE_MAKE_SECONDS)
+                if ch == 1:
+                    self.set(True)
+                else:
+                    self.set_channel(ch, True, reasons.get(ch, ""))
 
     def close(self):
         self.all_off()
@@ -288,12 +333,14 @@ def step(cfg: dict, relay: Relay, state_path: Path, test_spot: float | None = No
          test_delta: float | None = None, test_outdoor: float | None = None) -> None:
     now = datetime.now(TZ)
     st = load_state(state_path)
+    manual = is_manual(st)
     cur = bool(st.get("block_compressor"))
     try:
         spot, label = (test_spot, "TEST") if test_spot is not None else current_spot(cfg, now)
     except Exception as exc:
         log.error("Prishämtning misslyckades (%s) – fail-safe: normal drift", exc)
-        relay.set(False)
+        if not manual:
+            relay.set(False)
         if cur:
             st.update(block_compressor=False, last_switch=now.isoformat())
         # Kanal 2 och 3 beror på prognosen, inte på priset, så de utvärderas ändå.
@@ -309,8 +356,12 @@ def step(cfg: dict, relay: Relay, state_path: Path, test_spot: float | None = No
             log.error("Kurvstyrning misslyckades (%s) – fail-safe: kanal 2 och 3 av", cexc)
             st["ch2_on"] = st["ch3_on"] = False
             info = {"ch2_on": False, "ch3_on": False, "ch2_reason": "fel", "ch3_reason": "fel"}
-        relay.set_channel(2, bool(info["ch2_on"]), info.get("ch2_reason", ""))
-        relay.set_channel(3, bool(info["ch3_on"]), info.get("ch3_reason", ""))
+        if manual:
+            log.info("Manuellt läge: automatikens beslut används inte, reläerna står kvar som de ställts manuellt")
+        else:
+            relay.apply({1: False, 2: bool(info["ch2_on"]), 3: bool(info["ch3_on"]), 4: False},
+                        {2: info.get("ch2_reason", ""), 3: info.get("ch3_reason", "")})
+        remember_outputs(st, relay)
         save_state(state_path, st)
         return
     dh = dh_price(cfg, now)
@@ -331,7 +382,10 @@ def step(cfg: dict, relay: Relay, state_path: Path, test_spot: float | None = No
              "fjärrvärme %s mån %d: %.3f kr/kWh | brytpunkt spot %.3f kr exkl. moms",
              label, cfg["price_zone"], spot, el, cfg["cop"], hp, cfg["district_heating_tariff"], now.month, dh, be)
     log.info("Beslut: %s (%s)", "BLOCKERA KOMPRESSOR -> fjärrvärme" if new else "NORMAL DRIFT -> värmepump", reason)
-    relay.set(new)
+    if not manual:
+        if new and relay.level.get(3):
+            relay.apply({3: False}, {3: "kanal 1 slås till – kanal 3 släpps först"})
+        relay.set(new)
     w = None
     try:
         w = weather_summary(cfg, test_delta, test_outdoor)
@@ -346,8 +400,12 @@ def step(cfg: dict, relay: Relay, state_path: Path, test_spot: float | None = No
         log.error("Kurvstyrning misslyckades (%s) – fail-safe: kanal 2 och 3 av", exc)
         st["ch2_on"] = st["ch3_on"] = False
         info = {"ch2_on": False, "ch3_on": False, "ch2_reason": "fel i kurvstyrningen", "ch3_reason": "fel i kurvstyrningen"}
-    relay.set_channel(2, bool(info["ch2_on"]), info.get("ch2_reason", ""))
-    relay.set_channel(3, bool(info["ch3_on"]), info.get("ch3_reason", ""))
+    if manual:
+        log.info("Manuellt läge: automatikens beslut används inte, reläerna står kvar som de ställts manuellt")
+    else:
+        relay.apply({2: bool(info["ch2_on"]), 3: bool(info["ch3_on"]), 4: False},
+                    {2: info.get("ch2_reason", ""), 3: info.get("ch3_reason", "")})
+    remember_outputs(st, relay)
     st.update(block_compressor=new, last_check=now.isoformat(), last_spot=spot, threshold_spot=round(be, 4))
     if new != cur:
         st["last_switch"] = now.isoformat()
@@ -688,6 +746,127 @@ def update_curve_channels(cfg: dict, st: dict, now: datetime, w: dict | None, ch
     return info
 
 
+# ---------- Manuell styrning (webbknappar) ----------
+def is_manual(st: dict) -> bool:
+    return st.get("mode") == "manual"
+
+
+def relay_outputs(st: dict) -> dict:
+    out = st.get("relay_outputs") or {}
+    return {ch: bool(out.get(str(ch), False)) for ch in (1, 2, 3, 4)}
+
+
+def remember_outputs(st: dict, relay) -> None:
+    st["relay_outputs"] = {str(ch): bool(relay.level.get(ch, False)) for ch in (1, 2, 3, 4)}
+
+
+def _manual_outputs(st: dict) -> dict:
+    m = st.get("manual_outputs")
+    if isinstance(m, dict):
+        return {ch: bool(m.get(str(ch), False)) for ch in (1, 2, 3, 4)}
+    return relay_outputs(st)
+
+
+def _store_manual(st: dict, relay) -> None:
+    remember_outputs(st, relay)
+    st["manual_outputs"] = dict(st["relay_outputs"])
+
+
+def enforce_interlocks(levels: dict) -> dict:
+    """Ser till att sparade lägen aldrig har kanal 2 och 3 till samtidigt, eller kanal 1 och 3."""
+    lv = dict(levels)
+    if lv.get(2) and lv.get(3):
+        lv[3] = False
+    if lv.get(1) and lv.get(3):
+        lv[3] = False
+    return lv
+
+
+def manual_toggle(cfg: dict, relay, state_path: Path, ch: int) -> tuple[bool, str]:
+    """Växlar en kanal i manuellt läge. Returnerar (utfört, meddelande)."""
+    with CTRL_LOCK:
+        st = load_state(state_path)
+        if not is_manual(st):
+            msg = "Reläknapparna fungerar bara i manuellt läge. Byt till manuell reglering först."
+            log.info("Manuell åtgärd nekad: CH%d – %s", ch, msg)
+            return False, msg
+        cur = {c: bool(relay.level.get(c, False)) for c in (1, 2, 3, 4)}
+        target = not cur[ch]
+        want = dict(cur)
+        want[ch] = target
+        notes = []
+        if target and ch == 3 and cur[1]:
+            msg = "CH3 kan inte slås till medan CH1 är till. Slå av CH1 först."
+            log.info("Manuell åtgärd nekad: CH3 till – %s", msg)
+            st["manual_message"] = msg
+            save_state(state_path, st)
+            return False, msg
+        if target and ch == 1 and cur[3]:
+            want[3] = False
+            notes.append("CH3 släpptes eftersom CH1 slogs till")
+        if target and ch == 2 and cur[3]:
+            want[3] = False
+            notes.append("CH3 släpptes först (CH2 och CH3 är antingen/eller)")
+        if target and ch == 3 and cur[2]:
+            want[2] = False
+            notes.append("CH2 släpptes först (CH2 och CH3 är antingen/eller)")
+        relay.apply(want, {c: "manuell" for c in (1, 2, 3, 4)})
+        _store_manual(st, relay)
+        msg = f"CH{ch} {'till' if target else 'av'}" + (" – " + "; ".join(notes) if notes else "")
+        st["manual_message"] = msg
+        st["last_manual_action"] = datetime.now(TZ).isoformat(timespec="seconds")
+        save_state(state_path, st)
+        log.info("Manuell åtgärd: %s (reläer: %s)", msg,
+                 ", ".join(f"CH{c}={'till' if relay.level.get(c) else 'av'}" for c in (1, 2, 3, 4)))
+        return True, msg
+
+
+def set_mode(cfg: dict, relay, state_path: Path, manual: bool) -> str:
+    """Byter mellan automatisk och manuell reglering."""
+    with CTRL_LOCK:
+        st = load_state(state_path)
+        if manual:
+            if is_manual(st):
+                return "Manuell reglering är redan aktiv."
+            st["mode"] = "manual"
+            _store_manual(st, relay)
+            msg = "Manuell reglering: reläerna står kvar som de var och styrs nu med knapparna."
+            log.info("Manuell åtgärd: bytte till manuell reglering (reläer: %s)",
+                     ", ".join(f"CH{c}={'till' if relay.level.get(c) else 'av'}" for c in (1, 2, 3, 4)))
+        else:
+            if not is_manual(st):
+                return "Automatisk reglering är redan aktiv."
+            st["mode"] = "auto"
+            msg = "Automatisk reglering: styrningen tar över direkt."
+            log.info("Manuell åtgärd: bytte till automatisk reglering")
+        st["manual_message"] = msg
+        save_state(state_path, st)
+    if not manual:
+        try:
+            with CTRL_LOCK:
+                step(cfg, relay, state_path)
+        except Exception as exc:
+            log.exception("Fel när automatiken tog över (%s) – fail-safe: alla reläer av", exc)
+            with CTRL_LOCK:
+                relay.all_off()
+    return msg
+
+
+def restore_after_start(cfg: dict, relay, state_path: Path) -> None:
+    """Vid tjänstestart: i manuellt läge återställs de sparade manuella relälägena (med spärrarna)."""
+    st = load_state(state_path)
+    if is_manual(st):
+        lv = enforce_interlocks(_manual_outputs(st))
+        relay.apply(lv, {c: "återställt manuellt läge efter omstart" for c in (1, 2, 3, 4)})
+        _store_manual(st, relay)
+        save_state(state_path, st)
+        log.info("Manuellt läge återställt efter start: %s",
+                 ", ".join(f"CH{c}={'till' if lv[c] else 'av'}" for c in (1, 2, 3, 4)))
+    else:
+        st["mode"] = "auto"
+        save_state(state_path, st)
+
+
 def render_weather(cfg: dict) -> str:
     w = weather_summary(cfg)
     if not w:
@@ -728,6 +907,21 @@ def render_channels(cfg: dict, st: dict) -> str:
     else:
         ch1_state = "av (torrkörning, skulle vara av)" if dry else "av"
     ch1_reason = "fjärrvärme billigare än värmepumpen" if ch1_on else "värmepumpen är billigast eller lika"
+    manual = is_manual(st)
+    out = relay_outputs(st)
+    ch4_state = ("till" if out[4] else "av")
+    ch4_reason = "styrs bara manuellt" if manual else "av i automatiskt läge"
+    if manual:
+        def mlabel(on):
+            return ("till" if on else "av") + (" (torrkörning, pinnen rörs inte)" if dry else "")
+        ch1_state = mlabel(out[1])
+        ch4_state = mlabel(out[4])
+        c = dict(c)
+        c["ch2_state"] = mlabel(out[2])
+        c["ch3_state"] = mlabel(out[3])
+        ch1_reason = "manuellt läge – automatiken skulle: " + ch1_reason
+        c["ch2_reason"] = "automatiken skulle: " + str(c.get("ch2_reason") or "–")
+        c["ch3_reason"] = "automatiken skulle: " + str(c.get("ch3_reason") or "–")
     def cell(v):
         return html.escape(str(v if v is not None else "–"))
     steps = cfg["f370_extern_justering_steps"]
@@ -737,10 +931,12 @@ def render_channels(cfg: dict, st: dict) -> str:
 <tr><td>1 · GPIO{cfg['gpio_pin']}</td><td>Blockera kompressor (elpris)</td><td><b>{cell(ch1_state)}</b></td><td>{cell(ch1_reason)}</td></tr>
 <tr><td>2 · GPIO{cfg['gpio_pin_ch2']}</td><td>Extern justering, höjer kurvan {steps:+g} steg</td><td><b>{cell(c.get('ch2_state', '–'))}</b></td><td>{cell(c.get('ch2_reason'))}</td></tr>
 <tr><td>3 · GPIO{cfg['gpio_pin_ch3']}</td><td>Extern blockering av värme</td><td><b>{cell(c.get('ch3_state', '–'))}</b></td><td>{cell(c.get('ch3_reason'))}</td></tr>
+<tr><td>4 · GPIO{cfg.get('gpio_pin_ch4', 23)}</td><td>CH4</td><td><b>{cell(ch4_state)}</b></td><td>{cell(ch4_reason)}</td></tr>
 <tr><td>Kanal 3 blockerad idag</td><td colspan="3">{cell(c.get('ch3_today_min'))} min (senaste 24 h: {cell(c.get('ch3_24h_min'))} min, max {cfg['heatblock_ch3_max_minutes_per_24h']:g} min)</td></tr>
 <tr><td>Kanal 3 nästa tillåtna blockering</td><td colspan="3">{cell(c.get('ch3_next_allowed'))}</td></tr>
 </table>
-<p style="font-size:12px">{"Torrkörning: reläerna styrs inte, tabellen visar vad de skulle göra." if dry else "Live: läget är det som reläerna styrs till."} Kanal 2 och 3 är aldrig till samtidigt, och kanal 3 är aldrig till samtidigt som kanal 1.</p>"""
+
+<p style="font-size:12px">{"Torrkörning: reläerna styrs inte, tabellen visar vad de skulle göra." if dry else "Live: läget är det som reläerna styrs till."} Kanal 2 och 3 är aldrig till samtidigt, och kanal 3 är aldrig till samtidigt som kanal 1.{" I manuellt läge visar Läge reläernas verkliga läge; Orsak visar vad automatiken skulle göra." if manual else ""}</p>"""
 
 
 
@@ -898,9 +1094,39 @@ def render_soc() -> str:
 <p style="font-size:12px">Mäts var {SOC_SAMPLE_SECONDS} s. Maxvärdet gäller sedan Pi:n startades om och sparas över omstarter av tjänsten. Logg: soc_temp.csv.</p>"""
 
 
+def render_controls(cfg: dict, st: dict) -> str:
+    manual = is_manual(st)
+    out = relay_outputs(st)
+    mode_txt = "MANUELL REGLERING" if manual else "AUTOMATISK REGLERING"
+    mode_col = "#f0ad4e" if manual else "#0275d8"
+    dis = "" if manual else " disabled"
+    btns = []
+    for ch in (1, 2, 3, 4):
+        on = out[ch]
+        label = f"CH{ch}: {'till' if on else 'av'} – slå {'av' if on else 'till'}"
+        style = "background:#5cb85c;color:#fff" if on else "background:#eee"
+        btns.append(f'<form method="post" action="/relay" style="display:inline-block;margin:4px">'
+                    f'<input type="hidden" name="ch" value="{ch}">'
+                    f'<button type="submit"{dis} style="font-size:1.1em;padding:10px 16px;border-radius:8px;{style}">{html.escape(label)}</button></form>')
+    toggle = "Byt till automatisk reglering" if manual else "Byt till manuell reglering"
+    msg = st.get("manual_message")
+    msg_html = f'<p><b>{html.escape(str(msg))}</b></p>' if msg else ""
+    return f"""<h3>Styrning</h3>
+<div style="display:inline-block;padding:8px 14px;border-radius:8px;color:#fff;font-size:1.2em;background:{mode_col}"><b>{mode_txt}</b></div>
+<form method="post" action="/mode" style="display:inline-block;margin:4px 12px">
+<input type="hidden" name="mode" value="{'auto' if manual else 'manual'}">
+<button type="submit" style="font-size:1.1em;padding:10px 16px;border-radius:8px">{toggle}</button></form>
+<div>{''.join(btns)}</div>
+{msg_html}
+<p style="font-size:12px">Reläknapparna fungerar bara i manuellt läge. CH2 och CH3 är antingen/eller: slås den ena till släpps den andra först.
+CH3 kan inte slås till medan CH1 är till; slås CH1 till medan CH3 är till släpps CH3. CH4 styrs bara manuellt och är av i automatiskt läge.
+När man går tillbaka till automatisk reglering tar styrningen över direkt.</p>"""
+
+
 def render_page(cfg: dict, state_path: Path) -> str:
     now = datetime.now(TZ)
-    st = load_state(state_path)
+    with CTRL_LOCK:
+        st = load_state(state_path)
     dh = dh_price(cfg, now); be = breakeven_spot(cfg, dh)
     rows = []
     for d in (now, now + timedelta(days=1)):
@@ -942,6 +1168,7 @@ table{{border-collapse:collapse}}td{{padding:4px 10px;border-bottom:1px solid #d
 </table>
 <h3>Spotpris idag/imorgon</h3>{svg or '<p>Inga priser</p>'}
 <p style="font-size:12px">Grönt = värmepump billigast, rött = fjärrvärme billigast. Morgondagens priser publiceras ca 13:00.</p>
+{render_controls(cfg, st)}
 {render_weather(cfg)}
 {render_channels(cfg, st)}
 {render_soc()}
@@ -977,6 +1204,9 @@ class LimitedThreadingHTTPServer(ThreadingHTTPServer):
             self._slots.release()
 
 
+CTRL: dict | None = None   # {"relay": Relay} sätts av main innan webben startas
+
+
 def start_web(cfg: dict, state_path: Path) -> None:
     class H(BaseHTTPRequestHandler):
         timeout = 15  # långsamma/hängande klienter släpps efter 15 s
@@ -989,6 +1219,55 @@ def start_web(cfg: dict, state_path: Path) -> None:
                 body = f"Fel: {html.escape(str(exc))}".encode(); code = 500
             self.send_response(code); self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        def _send(self, code, body: bytes, ctype="text/html; charset=utf-8", extra=None):
+            self.send_response(code); self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.end_headers(); self.wfile.write(body)
+
+        def do_POST(self):
+            from urllib.parse import parse_qs, urlsplit
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if length < 0 or length > 4096:
+                self._send(413, b"For stor begaran"); return
+            # Enkel CSRF-kontroll: om webblasaren skickar Origin maste den vara samma vard som sidan.
+            origin = self.headers.get("Origin")
+            if origin and urlsplit(origin).netloc != (self.headers.get("Host") or ""):
+                log.warning("POST nekad: Origin %s matchar inte Host %s", origin, self.headers.get("Host"))
+                self._send(403, b"Nekad"); return
+            form = parse_qs(self.rfile.read(length).decode("utf-8", "replace"))
+            path = urlsplit(self.path).path
+            client = self.client_address[0]
+            try:
+                if CTRL is None or CTRL.get("relay") is None:
+                    self._send(503, b"Styrningen ar inte redo"); return
+                relay = CTRL["relay"]
+                if path == "/relay":
+                    try:
+                        ch = int((form.get("ch") or [""])[0])
+                    except ValueError:
+                        ch = 0
+                    if ch not in (1, 2, 3, 4):
+                        self._send(400, b"Okand kanal"); return
+                    log.info("Webbknapp: CH%d fran %s", ch, client)
+                    manual_toggle(cfg, relay, state_path, ch)
+                elif path == "/mode":
+                    want = (form.get("mode") or [""])[0]
+                    if want not in ("auto", "manual"):
+                        self._send(400, b"Okant lage"); return
+                    log.info("Webbknapp: lage %s fran %s", want, client)
+                    set_mode(cfg, relay, state_path, want == "manual")
+                else:
+                    self._send(404, b"Finns inte"); return
+            except Exception as exc:
+                log.exception("Fel vid webbåtgärd: %s", exc)
+                self._send(500, f"Fel: {html.escape(str(exc))}".encode()); return
+            self._send(303, b"", extra={"Location": "/"})
+
         def log_message(self, *a):
             pass
     bind = str(cfg.get("web_bind", "0.0.0.0"))
@@ -1040,6 +1319,8 @@ def main() -> int:
         return 0
     sp = Path(cfg["state_file"]).expanduser()
     relay = Relay(cfg, False)  # alla reläer av vid start
+    global CTRL
+    CTRL = {"relay": relay}
     log.info("Startar (dry_run=%s, zon %s, COP %.2f, tariff %s)", cfg["dry_run"], cfg["price_zone"], cfg["cop"], cfg["district_heating_tariff"])
     if not a.daemon:
         try:
@@ -1057,7 +1338,9 @@ def main() -> int:
     st0["ch2_on"] = False
     st0["ch3_on"] = False
     st0["ch3_started"] = None
+    st0.pop("manual_message", None)
     save_state(sp, st0)
+    restore_after_start(cfg, relay, sp)
     start_soc_monitor()
     if int(cfg.get("web_port", 0)):
         start_web(cfg, sp)
@@ -1070,18 +1353,22 @@ def main() -> int:
     try:
         while run[0]:
             try:
-                step(cfg, relay, sp)
+                with CTRL_LOCK:
+                    step(cfg, relay, sp)
             except Exception as exc:
                 log.exception("Fel i styrsteget (%s) – fail-safe: alla reläer av", exc)
-                relay.all_off()
+                with CTRL_LOCK:
+                    relay.all_off()
             purge_price_cache(cfg)
             sd_notify("WATCHDOG=1")
+            WAKE.clear()
             for i in range(int(cfg["interval_seconds"])):
                 if not run[0]:
                     break
                 if i and i % 60 == 0:
                     sd_notify("WATCHDOG=1")
-                time.sleep(1)
+                if WAKE.wait(1):
+                    break
     finally:
         log.info("Avslutar – alla reläer av (normal drift)")
         relay.close()
