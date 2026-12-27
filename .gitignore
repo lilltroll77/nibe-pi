@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Secrets / local config
+.env
+.env.*
+*.pem
+*.key
+secrets*
+credentials*
+*token*
+config.local.json
+
+# Runtime state and logs (created on the Pi)
+state.json
+soc_temp.csv
+soc_temp_max.json
+cache/
+*.log
+pid
+
+# Backups and transfer artifacts
+*.bak
+*.bak-*
+*.orig
+*.orig.py
+*.pre-*.py
+*.b64
+chunks/
+*.tgz
+
+# Camera test image and manual excerpts (copyright NIBE)
+cam-test.jpg
+f370_bilder/
+
+# OS
+.DS_Store
+Thumbs.db

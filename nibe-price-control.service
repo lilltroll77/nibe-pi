@@ -1,0 +1,14 @@
+[Unit]
+Description=NIBE F370 elprisstyrning (AUX-rela)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/nibe-pi/nibe_price_control.py --daemon --config %h/nibe-pi/config.json
+Restart=always
+RestartSec=30
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target
